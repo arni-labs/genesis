@@ -47,6 +47,7 @@ wake() {
 }
 
 put() { tl -o /dev/null -X PUT --data-binary @"$2" "https://$1.sandbox.tensorlake.ai/api/v1/files?path=$3"; }
+sha256() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
 
 # run_on <id> <timeout s> <user> <bash script>: runs it to its end, streaming its output; exits with its exit code.
 # Work inside a box is not traffic, so an authenticated call every 60 s keeps the box awake while the run lasts.
@@ -90,7 +91,15 @@ exec)
 provision)
     id=$(wake)
     put "$id" "$here/provision.sh" /tmp/ci-provision.sh && put "$id" "$here/route.sh" /tmp/ci-route.sh
-    run_on "$id" 3600 root 'bash /tmp/ci-provision.sh'
+    # The files API has answered 200 to an upload and kept the box's older file (ci-temperpaw, 1 Dec 2026), and provision
+    # then installed the old route.sh. So the box checks what it holds against the hashes of the files sent before it
+    # runs anything, and /opt/ci/route.sh after; any mismatch stops provision with an error.
+    p=$(sha256 "$here/provision.sh") r=$(sha256 "$here/route.sh")
+    run_on "$id" 3600 root "printf '%s  %s\\n' $p /tmp/ci-provision.sh $r /tmp/ci-route.sh | sha256sum -c \\
+        || { echo 'box: the box does not hold the provision.sh and route.sh sent; nothing installed'; exit 1; }
+        bash /tmp/ci-provision.sh || exit
+        echo '$r  /opt/ci/route.sh' | sha256sum -c || { echo 'box: /opt/ci/route.sh is not the route.sh sent'; exit 1; }" \
+        || { code=$?; suspend_box; exit $code; }
     suspend_box ;;
 run)
     repo=$(git rev-parse --show-toplevel)
