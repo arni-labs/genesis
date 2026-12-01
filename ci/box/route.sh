@@ -101,12 +101,14 @@ if [ -n "$hook" ]; then
     body=$(python3 -c 'import json,sys; print(json.dumps({"type": sys.argv[1], "id": sys.argv[2], "tests_url": sys.argv[3]}))' \
         "$verdict" "$commit" "$LABEL $verdict${said:+: $said}; $W/runs/$commit on $BOX_ID")
     signature=$(printf '%s' "$body" | python3 -c 'import hmac,sys; print(hmac.new(open(sys.argv[1],"rb").read().strip(), sys.stdin.buffer.read(), "sha256").hexdigest())' "$K/hook-secret")
-    took=no
-    for try in 1 2 3 4 5; do
-        curl -sS --fail-with-body --max-time 30 -X POST -H 'content-type: application/json' \
-            -H "x-katagami-signature: sha256=$signature" --data "$body" "$hook" && { echo; took=yes; break; }
-        sleep $((try * 3))
-    done
-    [ $took = yes ] && echo "route: the gate hook took the verdict" || { echo "route: the Factory's gate hook did not take the verdict"; exit 1; }
+    # The box's work is done by now, so box.lock is let go first and the next gate starts while this one delivers. A
+    # delivery that fails for a while (408, 429, 5xx, a timeout, a refused connection) is sent again every 10 s for up to
+    # 50 minutes: the hook takes one verdict per commit (it moves a commit only from Gating), so a repeat changes nothing,
+    # and 50 minutes stays inside the commit's 60 minutes in Gating. On 1 Dec 2026 katagami 639f89aa8's passed verdict
+    # met five 503s in 25 s while the app's node did not answer, and was lost. A refusal (401, 404, 409) is final.
+    exec 9>&-
+    curl -sS --fail-with-body --max-time 30 --retry 300 --retry-connrefused --retry-delay 10 --retry-max-time 3000 -X POST \
+        -H 'content-type: application/json' -H "x-katagami-signature: sha256=$signature" --data "$body" "$hook" \
+        && { echo; echo "route: the gate hook took the verdict"; } || { echo; echo "route: the Factory's gate hook did not take the verdict"; exit 1; }
 fi
 exit $code
